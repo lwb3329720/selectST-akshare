@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+pip-log.txt
+
+# 生成的选股结果（每次运行都会生成新的）
+欧奈尔体系分析-*.csv
+yjbb_sample.csv
+cols.txt
+
+# IDE
+.idea/
+*.swp
+*.swo
+*~

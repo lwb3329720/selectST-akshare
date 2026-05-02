@@ -1,0 +1,122 @@
+import pandas as pd
+from jqdata import *
+import datetime
+
+def filter_canslim_ultimate():
+    # 1. 动态获取日期
+    today = datetime.date.today()
+    context_date = today.strftime('%Y-%m-%d')
+#     context_date = '2026-04-28'
+    print(f"--- 正在执行 CAN SLIM 终极选股 (日期: {context_date}) ---")
+    
+    # 2. 财务及估值筛选 (包含 C: 营收增长 & A: 利润增长)
+    df_base = get_fundamentals(query(
+        valuation.code,
+        indicator.inc_net_profit_year_on_year,  # 净利润同比增速%
+        indicator.inc_total_revenue_year_on_year, # 营业收入同比增速%
+        indicator.statDate,                    
+        valuation.market_cap,                  
+        valuation.pe_ratio,                    
+        valuation.pb_ratio                     
+    ).filter(
+        indicator.inc_net_profit_year_on_year > 25,   # 利润增速 > 25%
+        indicator.inc_total_revenue_year_on_year > 20, # 营收增速 > 20% (欧奈尔核心指标)
+        valuation.market_cap > 50                   
+    ), date=context_date)
+
+    if df_base.empty:
+        print(f"截止 {context_date}，未发现业绩爆发（利润+营收双增）的股票。")
+        return pd.DataFrame(), context_date
+
+    initial_list = df_base['code'].tolist()
+
+    # 3. 过滤 ST 和 停牌
+    st_data = get_extras('is_st', initial_list, start_date=context_date, end_date=context_date)
+    price_data = get_price(initial_list, end_date=context_date, count=1, fields=['close', 'volume'])
+    
+    clean_list = []
+    for code in initial_list:
+        if st_data[code].iloc[0]: continue  
+        vol = price_data['volume'].loc[context_date, code]
+        if pd.isna(vol) or vol <= 0: continue
+        clean_list.append(code)
+
+    if not clean_list:
+        return pd.DataFrame(), context_date
+
+    # 4. L：欧奈尔加权 RS 评分 (相对强度)
+    def get_rs_rank(stock_list, end_date):
+        hist = get_price(stock_list, end_date=end_date, count=252, fields=['close'])['close']
+        r1 = hist.iloc[-1] / hist.iloc[-63]
+        r2 = hist.iloc[-1] / hist.iloc[-126]
+        r3 = hist.iloc[-1] / hist.iloc[-189]
+        r4 = hist.iloc[-1] / hist.iloc[0]
+        weighted_score = (r1 * 0.4) + (r2 * 0.2) + (r3 * 0.2) + (r4 * 0.2)
+        return weighted_score.rank(pct=True) * 99
+
+    rs_series = get_rs_rank(clean_list, context_date)
+
+    # 5. N：新高数据及当前价
+    high_prices = get_price(clean_list, end_date=context_date, count=250, fields=['high'])['high'].max()
+    curr_prices = price_data['close'].loc[context_date] # 获取当日收盘价
+
+    # 6. 合并数据并处理
+    result = df_base[df_base['code'].isin(clean_list)].copy()
+    result['股票名称'] = result['code'].apply(lambda x: get_security_info(x).display_name)
+    result['当日股价'] = result['code'].apply(lambda x: round(curr_prices[x], 2))
+    result['RS评分'] = result['code'].map(rs_series).apply(lambda x: round(x, 2))
+    result['距新高距离'] = result['code'].apply(lambda x: round(curr_prices[x] / high_prices[x], 4))
+    
+    # 动态财报标签
+    def get_report_label(stat_date):
+        year, month = stat_date[:4], stat_date[5:7]
+        quarter_map = {'03': 'Q1一季报', '06': 'Q2半年报', '09': 'Q3三季报', '12': '年报'}
+        return f"{year[-2:]}年{quarter_map.get(month, '财报')}"
+
+    result['财报类型'] = result['statDate'].apply(get_report_label)
+
+    # 匹配申万行业
+    industry_info = get_industry(clean_list, date=context_date)
+    result['申万一级'] = result['code'].apply(lambda x: industry_info[x]['sw_l1']['industry_name'] if 'sw_l1' in industry_info[x] else "-")
+    result['申万二级'] = result['code'].apply(lambda x: industry_info[x]['sw_l2']['industry_name'] if 'sw_l2' in industry_info[x] else "-")
+    result['申万三级'] = result['code'].apply(lambda x: industry_info[x]['sw_l3']['industry_name'] if 'sw_l3' in industry_info[x] else "-")
+
+    # 7. 最终筛选 (RS > 80, 距新高 15% 以内)
+    final_df = result[(result['RS评分'] > 80) & (result['距新高距离'] > 0.85)].copy()
+    
+    # 按利润增速降序
+    final_df = final_df.sort_values(by='inc_net_profit_year_on_year', ascending=False)
+
+    # 重命名列
+    final_df.rename(columns={
+        'code': '股票代码',
+        'inc_net_profit_year_on_year': '利润增速%',
+        'inc_total_revenue_year_on_year': '营收增速%',
+        'pe_ratio': 'PE(TTM)',
+        'pb_ratio': 'PB',
+        'market_cap': '市值(亿)'
+    }, inplace=True)
+
+    # 整理列序
+    cols = ['股票代码', '股票名称', '当日股价', '利润增速%', '营收增速%', 'RS评分', 
+            '申万一级', '申万二级', '申万三级', 'PE(TTM)', 'PB', '市值(亿)', '距新高距离', '财报类型']
+    final_df = final_df[cols]
+
+    return final_df, context_date
+
+# --- 运行并保存 ---
+try:
+    final_results, run_date = filter_canslim_ultimate()
+
+    if not final_results.empty:
+        file_name = f"欧奈尔体系分析-{run_date}.csv"
+        final_results.to_csv(file_name, index=False, encoding='utf_8_sig')
+        
+        print(f"\n筛选成功！共选出 {len(final_results)} 只“营收+利润”双爆发个股。")
+        print(f"数据已导出至: {file_name}")
+        print("\n前5名预览:")
+        print(final_results.head())
+    else:
+        print(f"今日 ({run_date}) 未发现符合双重增长及 RS 强度标准的个股。")
+except Exception as e:
+    print(f"程序运行出错: {e}")
